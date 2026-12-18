@@ -54,9 +54,11 @@ const MAX_REPORT_INTERVAL_SECS: u16 = 300;
 pub struct MonitorConfig {
     /// How often a reachable node is re-read.
     pub interval: Duration,
-    /// How long to wait before retrying a node that did not answer. Sleepy and
-    /// unplugged devices are the common case, and hammering them wastes radio
-    /// time that reachable nodes need.
+    /// Ceiling on how long to wait before retrying a node that did not answer.
+    /// Sleepy and unplugged devices are the common case, and hammering them
+    /// wastes radio time that reachable nodes need. The first misses are
+    /// retried sooner than this (see offline_retry_delay); this is the
+    /// longest gap once a node has stayed unreachable.
     pub offline_interval: Duration,
     /// Pause between individual node polls, so a large fabric does not produce
     /// a burst of traffic every cycle.
@@ -76,6 +78,15 @@ impl Default for MonitorConfig {
 /// Poll every known node forever.
 pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
     let mut last_polled: BTreeMap<u64, Instant> = BTreeMap::new();
+    // Consecutive failed attempts per node, so a sleepy device that missed
+    // once is tried again soon rather than left for the full offline interval.
+    let mut misses: BTreeMap<u64, u32> = BTreeMap::new();
+    // Nodes whose last CASE attempt was answered Busy, with the instant they
+    // may be tried again and how many Busy answers they have given in a row.
+    // Waiting is done by skipping the node on later passes, never by sleeping,
+    // so one busy node does not hold up the others.
+    let mut busy_until: BTreeMap<u64, Instant> = BTreeMap::new();
+    let mut busy_rounds: BTreeMap<u64, u32> = BTreeMap::new();
 
     loop {
         // A subscription that stopped reporting is dropped at the start of the
@@ -98,12 +109,21 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
                 continue;
             }
 
+            if let Some(until) = busy_until.get(&node.node_id) {
+                if Instant::now() < *until {
+                    continue;
+                }
+            }
+
             let due = match last_polled.get(&node.node_id) {
                 Some(last) => {
                     let interval = if node.available {
                         config.interval
                     } else {
-                        config.offline_interval
+                        offline_retry_delay(
+                            misses.get(&node.node_id).copied().unwrap_or(1),
+                            config.offline_interval,
+                        )
                     };
                     last.elapsed() >= interval
                 }
@@ -114,13 +134,43 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
             }
 
             last_polled.insert(node.node_id, Instant::now());
-            maintain_node(&context, node.node_id).await;
+            let busy_wait = maintain_node(&context, node.node_id).await;
+            busy_until.remove(&node.node_id);
+            if let Some(advertised_ms) = busy_wait {
+                let round = busy_rounds.entry(node.node_id).or_insert(0);
+                *round = round.saturating_add(1);
+                let delay = busy_retry_delay(*round, advertised_ms);
+                busy_until.insert(node.node_id, Instant::now() + delay);
+                log::info!(
+                    "Node {} answered CASE Busy (advertised {} ms); next attempt in {} ms",
+                    node.node_id,
+                    advertised_ms,
+                    delay.as_millis()
+                );
+            } else {
+                busy_rounds.remove(&node.node_id);
+            }
+            let reachable = context
+                .nodes
+                .get(node.node_id)
+                .map(|n| n.available)
+                .unwrap_or(false)
+                || context.subscriptions.is_live(node.node_id);
+            if reachable {
+                misses.remove(&node.node_id);
+            } else {
+                let count = misses.entry(node.node_id).or_insert(0);
+                *count = count.saturating_add(1);
+            }
             async_io::Timer::after(config.stagger).await;
         }
 
         // Forget nodes that have been removed, so the map cannot grow without
         // bound over a long run.
         last_polled.retain(|node_id, _| context.nodes.contains(*node_id));
+        misses.retain(|node_id, _| context.nodes.contains(*node_id));
+        busy_until.retain(|node_id, _| context.nodes.contains(*node_id));
+        busy_rounds.retain(|node_id, _| context.nodes.contains(*node_id));
         async_io::Timer::after(config.stagger.max(Duration::from_secs(1))).await;
     }
 }
@@ -135,7 +185,10 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
 /// would not be running. It is not forgotten here: a new one replaces it on
 /// success, and on failure it stays until the pass that finds it silent, which
 /// is the pass that logs it.
-pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
+///
+/// Returns the advertised minimum wait, in milliseconds, when the node's CASE
+/// attempt failed because the node answered Busy.
+pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) -> Option<u16> {
     let first_read = context.nodes.awaiting_first_interview(node_id);
     match context
         .matter
@@ -169,6 +222,12 @@ pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
                 }
             }
             mark_available(context, node_id, true);
+            None
+        }
+        Err(error) if busy_wait_ms(&error).is_some() => {
+            log::debug!("Node {} is busy: {}", node_id, error);
+            mark_available(context, node_id, false);
+            busy_wait_ms(&error)
         }
         Err(error) if unreachable(&error) => {
             log::debug!(
@@ -177,6 +236,7 @@ pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
                 error
             );
             mark_available(context, node_id, false);
+            None
         }
         Err(error) => {
             log::debug!(
@@ -184,9 +244,53 @@ pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
                 node_id,
                 error
             );
-            poll_node(context, node_id).await;
+            poll_node(context, node_id).await
         }
     }
+}
+
+
+/// How long to wait before the next attempt at a node that is unavailable.
+///
+/// A sleepy ICD is often only briefly unreachable: it was asleep, or its
+/// cached address went stale, when the controller happened to open CASE.
+/// Waiting the full offline interval after that first miss leaves it marked
+/// unavailable for minutes even though it wakes again much sooner. Retry
+/// after 15s, then 30s, 60s and 120s, and only then settle at
+/// offline_interval (300s by default) so a device that is genuinely gone
+/// is not hammered.
+fn offline_retry_delay(misses: u32, offline_interval: Duration) -> Duration {
+    const STEPS_SECS: [u64; 4] = [15, 30, 60, 120];
+    let delay = if misses == 0 {
+        Duration::from_secs(STEPS_SECS[0])
+    } else if (misses as usize) <= STEPS_SECS.len() {
+        Duration::from_secs(STEPS_SECS[(misses as usize) - 1])
+    } else {
+        offline_interval
+    };
+    delay.min(offline_interval)
+}
+
+/// How long to leave a node alone after it answered CASE Busy.
+///
+/// connectedhomeip waits the larger of the advertised minimum wait and an
+/// exponential backoff that starts at 1s and doubles, stopping at 32s. The
+/// advertised wait is a u16 of milliseconds, so it is at most 65535 ms.
+fn busy_retry_delay(round: u32, advertised_ms: u16) -> Duration {
+    let shift = round.saturating_sub(1).min(5);
+    let backoff = Duration::from_millis(1000u64 << shift);
+    backoff.max(Duration::from_millis(advertised_ms as u64))
+}
+
+/// The minimum wait a node advertised, if this error is a CASE Busy answer.
+fn busy_wait_ms(error: &ApiError) -> Option<u16> {
+    const MARKER: &str = "CASE busy; retry after ";
+    let start = error.details.find(MARKER)? + MARKER.len();
+    let digits: String = error.details[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }
 
 /// Whether an error means the node could not be reached at all, as opposed to
@@ -199,7 +303,9 @@ fn unreachable(error: &ApiError) -> bool {
 }
 
 /// Read one node and publish whatever changed.
-pub async fn poll_node(context: &Arc<ServerContext>, node_id: u64) {
+/// Returns the advertised minimum wait when the poll failed because the node
+/// answered CASE Busy.
+pub async fn poll_node(context: &Arc<ServerContext>, node_id: u64) -> Option<u16> {
     // A node this server has never read — one adopted from another server —
     // gets its first read treated as an interview rather than as a change.
     let first_read = context.nodes.awaiting_first_interview(node_id);
@@ -208,7 +314,7 @@ pub async fn poll_node(context: &Arc<ServerContext>, node_id: u64) {
     match context.matter.read_attributes(node_id, paths, false).await {
         Ok(attributes) => {
             if attributes.is_empty() {
-                return;
+                return None;
             }
             if first_read {
                 publish_first_interview(context, node_id, attributes);
@@ -216,10 +322,12 @@ pub async fn poll_node(context: &Arc<ServerContext>, node_id: u64) {
                 publish_changes(context, node_id, attributes, Coverage::Complete);
             }
             mark_available(context, node_id, true);
+            None
         }
         Err(error) => {
             log::debug!("Node {} did not answer a poll: {}", node_id, error);
             mark_available(context, node_id, false);
+            busy_wait_ms(&error)
         }
     }
 }
@@ -487,6 +595,23 @@ mod tests {
     }
 
     #[test]
+    fn busy_retry_honours_the_advertised_wait_and_backs_off() {
+        assert_eq!(busy_retry_delay(1, 0), Duration::from_secs(1));
+        assert_eq!(busy_retry_delay(3, 0), Duration::from_secs(4));
+        assert_eq!(busy_retry_delay(9, 0), Duration::from_secs(32));
+        assert_eq!(busy_retry_delay(1, 65535), Duration::from_millis(65535));
+        assert_eq!(busy_retry_delay(9, 2000), Duration::from_secs(32));
+    }
+
+    #[test]
+    fn busy_wait_is_read_from_the_error_details() {
+        let busy = ApiError::new(ProtocolError::NodeNotReady, "Node 9 CASE busy; retry after 65535 ms");
+        assert_eq!(busy_wait_ms(&busy), Some(65535));
+        let other = ApiError::new(ProtocolError::NodeNotReady, "Node 9 is not ready: RxTimeout");
+        assert_eq!(busy_wait_ms(&other), None);
+    }
+
+    #[test]
     fn polling_an_unknown_node_is_harmless() {
         let context = context_with_node();
         let events = context.events.subscribe();
@@ -499,5 +624,21 @@ mod tests {
     fn offline_nodes_are_polled_less_often() {
         let config = MonitorConfig::default();
         assert!(config.offline_interval > config.interval);
+    }
+
+    #[test]
+    fn offline_retries_start_soon_and_back_off_to_the_ceiling() {
+        let ceiling = Duration::from_secs(300);
+        assert_eq!(offline_retry_delay(1, ceiling), Duration::from_secs(15));
+        assert_eq!(offline_retry_delay(2, ceiling), Duration::from_secs(30));
+        assert_eq!(offline_retry_delay(3, ceiling), Duration::from_secs(60));
+        assert_eq!(offline_retry_delay(4, ceiling), Duration::from_secs(120));
+        assert_eq!(offline_retry_delay(5, ceiling), ceiling);
+        assert_eq!(offline_retry_delay(20, ceiling), ceiling);
+        // A configured ceiling below a step is still respected.
+        assert_eq!(
+            offline_retry_delay(1, Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
     }
 }

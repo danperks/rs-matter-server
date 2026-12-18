@@ -47,6 +47,16 @@ async fn open<'a, C: Crypto>(
 /// session, and waiting for the first response on it — because that is the
 /// point at which a timeout means the device, not the request, is the problem.
 fn reach_error(node_id: u64, error: rs_matter::error::Error) -> ApiError {
+    if error.code() == ErrorCode::Busy {
+        // The peer is mid-handshake and asked us to come back later. Carry the
+        // advertised wait in the details so the monitor can schedule this node
+        // without holding up the others.
+        let wait_ms = rs_matter::sc::case::take_busy_delay_ms();
+        return ApiError::new(
+            ProtocolError::NodeNotReady,
+            format!("Node {} CASE busy; retry after {} ms", node_id, wait_ms),
+        );
+    }
     match error.code() {
         ErrorCode::NoNetworkInterface | ErrorCode::NotFound | ErrorCode::RxTimeout => {
             ApiError::node_not_resolving(node_id)

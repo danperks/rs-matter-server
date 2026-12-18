@@ -1105,7 +1105,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2470,8 +2470,7 @@ dependencies = [
 [[package]]
 name = "rs-matter"
 version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c446621e934ed3b3e784cd2fd97ab7c3deb50758c8f3d1b5829c0acd245ad78"
+source = "git+https://github.com/danperks/rs-matter.git?branch=fix%2Fcase-busy-wait#eb33706baaee67453d49450aa102ea23b81880bf"
 dependencies = [
  "aes",
  "astro-dnssd",
@@ -2535,8 +2534,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-codegen"
 version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c942ec89ad2cc6dcd5fe224e1ee879e2b2d09aca97d54f8e505db5ef03ed42c"
+source = "git+https://github.com/danperks/rs-matter.git?branch=fix%2Fcase-busy-wait#eb33706baaee67453d49450aa102ea23b81880bf"
 dependencies = [
  "convert_case",
  "miette",
@@ -2555,8 +2553,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-macros"
 version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0926370a531f423f8e887d84d7562d2b03727070583b5c80984d68e58a3bd961"
+source = "git+https://github.com/danperks/rs-matter.git?branch=fix%2Fcase-busy-wait#eb33706baaee67453d49450aa102ea23b81880bf"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2627,7 +2624,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2995,7 +2992,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

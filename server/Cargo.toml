@@ -89,3 +89,6 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.21"
 futures-util = "0.3"
 tempfile = "3"
+
+[patch.crates-io]
+rs-matter = { git = "https://github.com/danperks/rs-matter.git", branch = "fix/case-busy-wait" }
